@@ -17,6 +17,8 @@ export class Table {
   /** The same mark showing through the paper that lies on it. */
   private readonly through: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   private readonly seal: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+  private glow = 0;
+  private lampBase = 0;
 
   constructor(private readonly kit: Kit) {
     const { scene } = this;
@@ -102,6 +104,21 @@ export class Table {
     this.seal.scale.setScalar(1 + (1 - k) * 0.9);
     this.seal.rotation.z = -0.16 + (1 - k) * 0.3;
     this.seal.material.opacity = Math.min(1, k * 1.6);
+  }
+
+  /** Lights the stamp up for a moment: a dot landing on it, or the sheet stamped. */
+  flash(strength: number): void {
+    this.glow = Math.max(this.glow, strength);
+  }
+
+  /** Lets a flash die away: the lamp brightens and the mark swells, then both settle. */
+  tick(dt: number): void {
+    if (this.glow === 0) this.lampBase = this.lamp.intensity;
+    this.glow = Math.max(0, this.glow - dt * 2.2);
+    const k = this.kit.reducedMotion ? 0 : this.glow;
+    this.lamp.intensity = this.lampBase * (1 + 0.28 * k);
+    this.through.scale.setScalar(1 + 0.22 * k);
+    this.printed.scale.setScalar(1 + 0.22 * k);
   }
 
   /** Carries the seal off with the sheet it is on. The mark on the mat stays. */

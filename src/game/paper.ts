@@ -228,11 +228,15 @@ export function placeDot(pieces: readonly Piece[], dot: Dot): DotPlace | null {
   return null;
 }
 
-/** Which dots sit exactly on the stamp, in the order they are listed. */
-export function dotsOnStamp(sheet: Sheet, stamp: Vec): boolean[] {
+/** Where a dot is against the stamp: off it, on it with its ink face down, or on it ink up, which is the only way it counts. */
+export type OnStamp = 'off' | 'down' | 'up';
+
+/** How each dot sits against the stamp, in the order they are listed. */
+export function dotsOnStamp(sheet: Sheet, stamp: Vec): OnStamp[] {
   return sheet.dots.map((dot) => {
     const now = placeDot(sheet.pieces, dot);
-    return now !== null && Math.hypot(now.p.x - stamp.x, now.p.y - stamp.y) < 0.01;
+    if (now === null || Math.hypot(now.p.x - stamp.x, now.p.y - stamp.y) >= 0.01) return 'off';
+    return now.inkUp ? 'up' : 'down';
   });
 }
 

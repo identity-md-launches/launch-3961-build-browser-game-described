@@ -24,6 +24,8 @@ const AWAY = 9;
 /** How far the flap in hand is lifted, as a share of a full turn. */
 const LIFT_HELD = 0.035;
 const LIFT_PRESSED = 0.09;
+/** How long a sheet shakes when the crease in hand will not fold. */
+const NUDGE = 0.28;
 
 /** A press longer than this, with the pointer moved further than that, was a drag and not a click. */
 const CLICK_SECONDS = 0.3;
@@ -68,6 +70,8 @@ class Crease implements Game {
   private hinted = false;
   private told: InputState['device'] | null = null;
   private shownOnStamp = 0;
+  /** Time left on the shake of a fold that would not go. */
+  private nudge = 0;
 
   private demoClock = 0;
   private readonly demo: ReadonlyArray<{ sheet: Sheet; lines: CreaseLine[]; fold: Fold | null }>;
@@ -119,8 +123,10 @@ class Crease implements Game {
     this.pointer.reset({ x: 0.35, y: -level.size / 4 });
     this.table.alignTo(level.size);
     this.table.setStamp(stampOf(level));
-    this.kit.hud.objective(`${index + 1} of ${LEVELS.length}: ${level.name}`);
-    if (index > 0) this.kit.hud.say('');
+    const dots = level.dots.length === 1 ? 'the dot' : `${level.dots.length} dots`;
+    this.kit.hud.objective(`Sheet ${index + 1} of ${LEVELS.length}: ${dots} onto the stamp, ink up`);
+    if (index > 0) this.kit.hud.say(`${level.name}. ${level.news ?? `It can be done in ${level.best} folds.`}`, level.news ? 9 : 4);
+    this.nudge = 0;
     this.sound.sheet();
   }
 
@@ -181,6 +187,7 @@ class Crease implements Game {
     const fold = this.pointer.fold();
     if (!fold) {
       this.sound.stiff();
+      this.nudge = NUDGE;
       this.kit.hud.say(this.pointer.hold
         ? 'A layer here has no crease, so this line will not fold yet.'
         : 'Point closer to a dotted crease to fold it.', 4);
@@ -210,9 +217,15 @@ class Crease implements Game {
     if (turns.length > 0) { this.beginTurn(); this.turnClock = 0; return; }
     if (done) this.sound.land(this.play.sheet.pieces.length);
     const count = this.play.onStamp;
-    if (count > this.shownOnStamp) this.sound.dot(count);
+    if (count > this.shownOnStamp) { this.sound.dot(count); this.table.flash(0.7); }
     this.shownOnStamp = count;
-    if (this.play.solved) this.stampIt();
+    if (this.play.solved) { this.stampIt(); return; }
+    const down = this.play.faceDown;
+    if (down > 0 && done && !done.back) {
+      this.kit.hud.say(down === 1
+        ? 'A dot is on the stamp with its ink face down. Turn it over to count it.'
+        : `${down} dots are on the stamp with their ink face down. Turn them over to count them.`, 5);
+    }
   }
 
   private stampIt(): void {
@@ -225,6 +238,7 @@ class Crease implements Game {
     this.over += extra;
     this.score += Math.max(400, 1000 - extra * 100);
     this.sound.solved();
+    this.table.flash(1.4);
     this.kit.hud.say(extra === 0
       ? `Stamped in ${play.folds} folds, the fewest there are.`
       : `Stamped in ${play.folds} folds. It can be done in ${play.level.best}.`, STAMPED + 0.4);
@@ -294,6 +308,10 @@ class Crease implements Game {
       : this.stage === 'arriving' ? -AWAY * (1 - clamp01(this.clock / ARRIVE)) ** 3
         : this.stage === 'leaving' ? AWAY * clamp01(this.clock / LEAVE) ** 3 : 0;
     paper.group.position.y = slide;
+    // A fold that will not go: the sheet shakes its head.
+    this.nudge = Math.max(0, this.nudge - dt);
+    paper.group.position.x = this.kit.reducedMotion ? 0 : Math.sin(this.nudge * 60) * 0.06 * (this.nudge / NUDGE);
+    table.tick(dt);
     table.setPaper(paper.height, air, this.stage === 'leaving' ? 0 : 0.92);
     table.slide(this.stage === 'leaving' ? slide : 0, stampOf(play.level));
     if (this.stage === 'stamped') table.setSeal(this.kit.reducedMotion ? 1 : clamp01((this.clock - 0.02) / 0.13), paper.height);
@@ -302,7 +320,8 @@ class Crease implements Game {
   private readouts(): void {
     const { hud } = this.kit;
     hud.counter('dots', 'On the stamp', `${this.play.turns.length > 0 ? this.shownOnStamp : this.play.onStamp}/${this.play.sheet.dots.length}`);
-    hud.counter('folds', 'Folds', String(this.play.folds));
+    hud.counter('folds', 'Folds', `${this.play.folds} (fewest ${this.play.level.best})`);
+    hud.counter('score', 'Score', String(this.score));
   }
 
   /**
@@ -370,7 +389,7 @@ class Crease implements Game {
 export const gameDefinition: GameDefinition = {
   title: 'Crease',
   tagline: 'A paper folding puzzle',
-  briefing: 'Fold the sheet along its dotted creases until every ink dot lies on the red stamp. Take your time: there is no clock, and any fold can be undone.',
+  briefing: 'Fold the sheet along its dotted creases until every ink dot lies on the red stamp, ink side up. Ten sheets, no clock, and any fold can be undone.',
   theme: { accent: PALETTE.stamp, ink: '#f7f3ea', surface: '#16201f' },
   actions: { primary: 'Fold', secondary: 'Undo', use: 'Restart' },
   setup: (kit) => new Crease(kit),

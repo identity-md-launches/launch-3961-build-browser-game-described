@@ -27,7 +27,10 @@ export class Play {
   }
 
   get folds(): number { return this.moves.length; }
-  get onStamp(): number { return dotsOnStamp(this.sheet, stampOf(this.level)).filter(Boolean).length; }
+  /** Dots on the stamp ink up: the ones that count. */
+  get onStamp(): number { return dotsOnStamp(this.sheet, stampOf(this.level)).filter((one) => one === 'up').length; }
+  /** Dots on the stamp with their ink face down, which do not count yet. */
+  get faceDown(): number { return dotsOnStamp(this.sheet, stampOf(this.level)).filter((one) => one === 'down').length; }
   get solved(): boolean { return this.onStamp === this.sheet.dots.length; }
   get canUndo(): boolean { return this.moves.length > 0 || this.shelved.length > 0; }
 
