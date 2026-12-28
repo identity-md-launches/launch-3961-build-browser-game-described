@@ -1,26 +1,32 @@
 // Crease: fold a sheet of paper flat, seen from straight above, until every ink
 // dot lies on the red stamp. This file runs the levels one after another and
 // joins the parts: the paper (paper.ts, play.ts), how it is drawn (sheetview.ts,
-// table.ts, framing.ts), the pointer (pointer.ts, overlay.ts) and the sound.
+// bend.ts, framing.ts), the desk round it (table.ts, clutter.ts, effects.ts,
+// glow.ts), the pointer (pointer.ts, overlay.ts) and the sound (audio.ts).
 import type { Action, Game, GameDefinition, InputState, Kit, RunSnapshot } from '../platform/kit/types';
+import type * as THREE from 'three';
+import { Clutter, PRESS } from './clutter';
+import { Effects } from './effects';
 import { Framing, type Box, type Window2D } from './framing';
+import type { Vec } from './geometry';
+import { Glow } from './glow';
 import { LEVELS, TITLE_FOLDS, TITLE_SHEET, TITLE_STAMP, stampOf } from './levels';
 import { Overlay } from './overlay';
 import { creaseLines, extent, foldSheet, layFlat, type CreaseLine, type Fold, type Sheet } from './paper';
 import { PALETTE } from './palette';
 import { Play } from './play';
 import { Pointer } from './pointer';
-import { SheetView } from './sheetview';
+import { SheetView, heightOf } from './sheetview';
 import { Sound } from './audio';
 import { Table } from './table';
 
 type Stage = 'arriving' | 'playing' | 'stamped' | 'leaving';
 
-const ARRIVE = 0.5;
-const LEAVE = 0.4;
-const STAMPED = 2.1;
-/** How far off the desk a new sheet comes from. */
-const AWAY = 9;
+const ARRIVE = 0.55;
+const LEAVE = 0.5;
+const STAMPED = 2.5;
+/** How small a finished sheet gets on its way to the pile. */
+const FILED = 0.16;
 /** How far the flap in hand is lifted, as a share of a full turn. */
 const LIFT_HELD = 0.035;
 const LIFT_PRESSED = 0.09;
@@ -52,10 +58,18 @@ class Crease implements Game {
 
   private index = 0;
   private play = new Play(LEVELS[0]);
+  private readonly clutter: Clutter;
+  private readonly effects: Effects;
+  private readonly glow: Glow;
   private stage: Stage = 'arriving';
   private clock = 0;
   private turnClock = 0;
   private lift = 0;
+  /** How far the flap was already up when its turn began. */
+  private liftedFrom = 0;
+  /** What the paper needs of the desk, once every turn has been made. */
+  private room: Box = { left: -3, right: 3, bottom: -3, top: 3 };
+  private sealed = false;
   private lastHold: Pointer['hold'] = null;
   private pressing = false;
   private pressedFor = 0;
@@ -73,6 +87,7 @@ class Crease implements Game {
   /** Time left on the shake of a fold that would not go. */
   private nudge = 0;
 
+  private tall = false;
   private demoClock = 0;
   private readonly demo: ReadonlyArray<{ sheet: Sheet; lines: CreaseLine[]; fold: Fold | null }>;
 
@@ -83,7 +98,10 @@ class Crease implements Game {
     this.sound = new Sound(kit);
     this.scene = this.table.scene;
     this.camera = this.framing.camera;
-    this.scene.add(this.paper.group);
+    this.clutter = new Clutter(kit, this.table.environment, LEVELS.length);
+    this.effects = new Effects(kit);
+    this.glow = new Glow(kit, this.scene, this.camera);
+    this.scene.add(this.paper.group, this.clutter.group, this.effects.group);
     let sheet = layFlat(TITLE_SHEET);
     const demo: Array<{ sheet: Sheet; lines: CreaseLine[]; fold: Fold | null }> = [];
     for (const fold of TITLE_FOLDS) {
@@ -105,6 +123,7 @@ class Crease implements Game {
     this.over = 0;
     this.told = null;
     this.framing.jump();
+    this.clutter.filed(0);
     this.lay(0);
   }
 
@@ -127,6 +146,8 @@ class Crease implements Game {
     this.kit.hud.objective(`Sheet ${index + 1} of ${LEVELS.length}: ${dots} onto the stamp, ink up`);
     if (index > 0) this.kit.hud.say(`${level.name}. ${level.news ?? `It can be done in ${level.best} folds.`}`, level.news ? 9 : 4);
     this.nudge = 0;
+    this.sealed = false;
+    this.sound.setDepth(index / (LEVELS.length - 1));
     this.sound.sheet();
   }
 
@@ -137,13 +158,19 @@ class Crease implements Game {
     if (this.stage === 'playing') this.playing(dt, input);
     else this.waiting = null;
     if (this.stage === 'stamped') {
-      const skip = input.pressed('primary') && this.clock > 0.6;
+      if (!this.sealed && this.clock >= (this.kit.reducedMotion ? 0 : PRESS.down)) this.strike();
+      const skip = input.pressed('primary') && this.clock > 0.9;
       if (this.clock > STAMPED || skip) this.next();
     }
-    if (this.stage === 'leaving' && this.clock >= (this.kit.reducedMotion ? 0 : LEAVE)) this.lay(this.index + 1);
+    if (this.stage === 'leaving' && this.clock >= (this.kit.reducedMotion ? 0 : LEAVE)) {
+      this.clutter.filed(this.solved);
+      this.lay(this.index + 1);
+    }
 
     this.frame(dt);
     this.show(dt);
+    this.clutter.update(dt, this.room, this.tall);
+    this.effects.update(dt);
     this.readouts();
     if (this.stage === 'playing' && this.play.turns.length === 0) this.overlay.draw(this.framing, this.pointer, this.pressing);
     else this.overlay.clear();
@@ -157,7 +184,7 @@ class Crease implements Game {
     }
     const before = pointer.hold;
     pointer.update(dt, input, play.lines, this.framing.box, this.framing.scale);
-    if (play.turns.length === 0 && pointer.hold && pointer.hold !== before && pointer.hold.crease.key !== before?.crease.key) this.sound.touch();
+    if (play.turns.length === 0 && pointer.hold && pointer.hold !== before && pointer.hold.crease.key !== before?.crease.key) this.sound.touch(this.pan(pointer.at));
 
     if (input.pressed('primary')) { this.pressing = true; this.pressedFor = 0; pointer.dragged = 0; }
     this.pressedFor += dt;
@@ -175,10 +202,10 @@ class Crease implements Game {
     this.waiting = null;
     if (action === 'primary') this.foldHere();
     else if (action === 'secondary') {
-      if (play.undo()) this.undos += 1; else this.kit.hud.say('The sheet is flat. There is no fold to undo.', 3);
+      if (play.undo()) this.undos += 1; else { this.sound.none(); this.kit.hud.say('The sheet is flat. There is no fold to undo.', 3); }
     } else if (action === 'use') {
       if (play.restart()) { this.restarts += 1; this.kit.hud.say('Sheet laid flat. Undo brings your folds back.', 4); }
-      else this.kit.hud.say('The sheet is already flat.', 3);
+      else { this.sound.none(); this.kit.hud.say('The sheet is already flat.', 3); }
     }
     if (play.turns.length > 0) this.beginTurn();
   }
@@ -186,8 +213,7 @@ class Crease implements Game {
   private foldHere(): void {
     const fold = this.pointer.fold();
     if (!fold) {
-      this.sound.stiff();
-      this.nudge = NUDGE;
+      if (this.pointer.hold) { this.sound.stiff(this.pan(this.pointer.at)); this.nudge = NUDGE; } else this.sound.none();
       this.kit.hud.say(this.pointer.hold
         ? 'A layer here has no crease, so this line will not fold yet.'
         : 'Point closer to a dotted crease to fold it.', 4);
@@ -204,8 +230,15 @@ class Crease implements Game {
   private beginTurn(): void {
     const turn = this.play.turns[0];
     // A flap that was already lifted in the hand carries on from there.
-    this.turnClock = turn.back ? 0 : clamp01(this.lift) * turn.seconds;
-    this.sound.turn(turn.seconds, turn.back);
+    this.liftedFrom = turn.back ? 0 : this.lift;
+    this.turnClock = 0;
+    this.sound.turn(turn.seconds, turn.back, this.pan(this.pointer.at));
+  }
+
+  /** Where in the view a place on the desk is, left (-1) to right (1), for the sound of it. */
+  private pan(at: Vec): number {
+    const { width } = this.kit.hud.layout();
+    return (this.framing.toView(at).x / width) * 2 - 1;
   }
 
   private turning(dt: number): void {
@@ -214,10 +247,20 @@ class Crease implements Game {
     if (this.turnClock < turns[0].seconds) return;
     const done = turns.shift();
     this.lift = 0;
-    if (turns.length > 0) { this.beginTurn(); this.turnClock = 0; return; }
-    if (done) this.sound.land(this.play.sheet.pieces.length);
+    if (turns.length > 0) { this.beginTurn(); return; }
+    const stamp = stampOf(this.play.level);
+    const { sheet } = this.play;
+    const top = this.topOf(sheet);
+    if (done) {
+      this.sound.land(sheet.pieces.length, this.pan(this.pointer.at));
+      if (!done.back) this.effects.puff(this.paper.landing(sheet, done.fold), top);
+    }
     const count = this.play.onStamp;
-    if (count > this.shownOnStamp) { this.sound.dot(count); this.table.flash(0.7); }
+    if (count > this.shownOnStamp) {
+      this.sound.dot(count, this.pan(stamp));
+      this.table.flash(0.7);
+      this.effects.dot(stamp, top);
+    }
     this.shownOnStamp = count;
     if (this.play.solved) { this.stampIt(); return; }
     const down = this.play.faceDown;
@@ -237,22 +280,38 @@ class Crease implements Game {
     this.solved += 1;
     this.over += extra;
     this.score += Math.max(400, 1000 - extra * 100);
-    this.sound.solved();
-    this.table.flash(1.4);
+    const stamp = stampOf(play.level);
+    this.sealed = false;
+    this.sound.solved(this.kit.reducedMotion ? 0.01 : PRESS.down, this.pan(stamp));
+    if (!this.kit.reducedMotion) this.clutter.press(stamp, this.topOf(play.sheet));
     this.kit.hud.say(extra === 0
       ? `Stamped in ${play.folds} folds, the fewest there are.`
       : `Stamped in ${play.folds} folds. It can be done in ${play.level.best}.`, STAMPED + 0.4);
+  }
+
+  /** The moment the stamp meets the paper. */
+  private strike(): void {
+    this.sealed = true;
+    this.table.flashSeal();
+    this.effects.sealed(stampOf(this.play.level), this.topOf(this.play.sheet));
+    this.clutter.startle();
+  }
+
+  private topOf(sheet: Sheet): number {
+    return heightOf(sheet) + 0.02;
   }
 
   private next(): void {
     if (this.index + 1 < LEVELS.length) {
       this.stage = 'leaving';
       this.clock = 0;
+      this.sound.file(this.pan(this.clutter.tray));
       return;
     }
     if (this.finished) return;
     this.finished = true;
     this.overlay.clear();
+    this.sound.finale();
     this.kit.end({
       won: true,
       title: 'Every sheet stamped',
@@ -278,6 +337,8 @@ class Crease implements Game {
       left: Math.min(-half, paper.left - 0.4), right: Math.max(half, paper.right + 0.4),
       bottom: Math.min(-half, paper.bottom - 0.4), top: Math.max(half, paper.top + 0.4),
     };
+    this.room = box;
+    this.tall = layout.height > layout.width;
     const pad = layout.shape === 'wide' ? 12 : 4;
     const into: Window2D = { left: layout.free.left + pad, right: layout.free.right - pad, top: layout.free.top + pad, bottom: layout.free.bottom - pad };
     if (this.kit.reducedMotion) this.framing.jump();
@@ -287,12 +348,10 @@ class Crease implements Game {
   private show(dt: number): void {
     const { play, paper, table } = this;
     const turn = play.turns[0];
-    let air = false;
     if (turn) {
       const k = clamp01(this.turnClock / turn.seconds);
       paper.show({ sheet: turn.flat, lines: play.lines, fold: turn.fold, held: null });
-      paper.lift(turn.back ? 1 - ease(k) : ease(Math.max(k, 0)));
-      air = true;
+      paper.lift(turn.back ? 1 - ease(k) : this.liftedFrom + (1 - this.liftedFrom) * ease(k));
     } else {
       const inHand = this.stage === 'playing' ? this.pointer.fold() : null;
       const held = this.stage === 'playing' && this.pointer.hold ? this.pointer.hold.crease : null;
@@ -304,17 +363,43 @@ class Crease implements Game {
       this.lift = this.kit.reducedMotion ? 0 : this.lift + (goal - this.lift) * (1 - Math.exp(-16 * dt));
       if (inHand) paper.lift(this.lift);
     }
-    const slide = this.kit.reducedMotion ? 0
-      : this.stage === 'arriving' ? -AWAY * (1 - clamp01(this.clock / ARRIVE)) ** 3
-        : this.stage === 'leaving' ? AWAY * clamp01(this.clock / LEAVE) ** 3 : 0;
-    paper.group.position.y = slide;
+    this.carry(dt);
+    table.tick(dt, this.camera.position.z, this.middle());
+    table.setPaper(paper.height, turn !== undefined || this.stage === 'stamped', this.stage === 'leaving' ? 0 : 0.92);
+  }
+
+  private middle(): Vec {
+    return { x: (this.room.left + this.room.right) / 2, y: (this.room.bottom + this.room.top) / 2 };
+  }
+
+  /** Moves the whole sheet: in from below, a shake when a fold will not go, and off to the pile when it is stamped. */
+  private carry(dt: number): void {
+    const { group } = this.paper;
+    const calm = this.kit.reducedMotion;
+    const stamp = stampOf(this.play.level);
+    group.scale.setScalar(1);
+    group.rotation.z = 0;
     // A fold that will not go: the sheet shakes its head.
     this.nudge = Math.max(0, this.nudge - dt);
-    paper.group.position.x = this.kit.reducedMotion ? 0 : Math.sin(this.nudge * 60) * 0.06 * (this.nudge / NUDGE);
-    table.tick(dt);
-    table.setPaper(paper.height, air, this.stage === 'leaving' ? 0 : 0.92);
-    table.slide(this.stage === 'leaving' ? slide : 0, stampOf(play.level));
-    if (this.stage === 'stamped') table.setSeal(this.kit.reducedMotion ? 1 : clamp01((this.clock - 0.02) / 0.13), paper.height);
+    group.position.set(calm ? 0 : Math.sin(this.nudge * 60) * 0.06 * (this.nudge / NUDGE), 0, 0);
+    if (!calm && this.stage === 'arriving') {
+      const left = (1 - clamp01(this.clock / ARRIVE)) ** 3;
+      const { height } = this.kit.hud.layout();
+      group.position.y = -left * ((this.framing.scale * height) / 2 + this.play.level.size);
+      group.position.z = left * 1.4;
+      group.rotation.z = left * 0.35;
+    }
+    let size = 1;
+    if (!calm && this.stage === 'leaving') {
+      const k = ease(clamp01(this.clock / LEAVE));
+      const { tray } = this.clutter;
+      size = 1 + (FILED - 1) * k;
+      const paper = extent(this.play.sheet);
+      const middle = { x: (paper.left + paper.right) / 2, y: (paper.bottom + paper.top) / 2 };
+      group.scale.setScalar(size);
+      group.position.set(middle.x + (tray.x - middle.x) * k - size * middle.x, middle.y + (tray.y - middle.y) * k - size * middle.y, Math.sin(k * Math.PI) * 1.2 + k * 0.3);
+    }
+    if (this.sealed) this.table.setSeal({ x: group.position.x + stamp.x * size, y: group.position.y + stamp.y * size }, group.position.z + (this.paper.height + 0.02) * size, size);
   }
 
   private readouts(): void {
@@ -334,14 +419,21 @@ class Crease implements Game {
     const into: Window2D = wide ? { left: width * 0.46, right: width, top: 0, bottom: height } : { left: 0, right: width, top: 0, bottom: Math.max(height * 0.2, (height - card) / 2) };
     const paper = extent(sheet);
     const room = wide ? 1 : 0.3;
+    this.tall = !wide;
+    this.room = { left: paper.left - 0.5, right: paper.right + 0.5, bottom: paper.bottom - 0.5, top: paper.top + 0.5 };
     this.framing.aim({ left: paper.left - room, right: paper.right + room, bottom: paper.bottom - room, top: paper.top + room }, width, height, into, dt);
   }
 
   /** Behind the title, a sheet folds and unfolds itself. Behind the end screen lies the last sheet, stamped. */
   idle(dt: number): void {
+    this.sound.update(dt);
+    this.effects.update(dt);
+    this.clutter.update(dt, this.room, this.tall);
+    this.table.tick(dt, this.camera.position.z, this.middle());
     if (this.finished) {
       if (this.kit.reducedMotion) this.framing.jump();
       this.besideCard(this.play.sheet, 510, dt);
+      this.effects.shower(dt, { x: this.camera.position.x, y: this.camera.position.y }, 7);
       return;
     }
     this.demoClock += dt;
@@ -355,7 +447,10 @@ class Crease implements Game {
     const now = this.demo[n];
     this.table.setStamp(TITLE_STAMP);
     this.table.alignTo(TITLE_SHEET.size);
-    this.paper.group.position.y = 0;
+    this.paper.group.position.set(0, 0, 0);
+    this.paper.group.rotation.z = 0;
+    this.paper.group.scale.setScalar(1);
+    this.clutter.filed(3);
     const up = step >= steps * 2 ? 0 : back ? 1 - ease(part) : ease(part);
     this.paper.show({ sheet: now.sheet, lines: now.lines, fold: up > 0 ? now.fold : null, held: null });
     if (up > 0) this.paper.lift(up);
@@ -363,6 +458,8 @@ class Crease implements Game {
     this.framing.jump();
     this.besideCard(this.demo[0].sheet, 390, dt);
   }
+
+  render(renderer: THREE.WebGLRenderer): void { this.glow.render(renderer); }
 
   snapshot(): RunSnapshot {
     const { play } = this;

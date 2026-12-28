@@ -3,18 +3,22 @@
 // through, so whatever lies under other layers still shows on top, paler.
 import * as THREE from 'three';
 import type { Kit } from '../platform/kit/types';
+import { reach, roll, strips, type Corner, type Hinge } from './bend';
 import { along, inside, isFaceDown, joined, lineKey, lineThrough, pointOn, type Interval, type Line, type Vec } from './geometry';
 import { PALETTE } from './palette';
 import { creasesOn, outlineOnTable, placeDot, split, type CreaseLine, type Fold, type Piece, type Sheet } from './paper';
-import { paperTextures } from './textures';
+import { LAMP_AT } from './table';
+import { grainTextures, paperTextures } from './textures';
 
 const LAYER = 0.012;
 const DOT = 0.3;
 const PITCH = 0.125;
 const SHADE = 0.13;
 
-/** Triangles being gathered for one mesh. */
+/** Triangles being gathered for one mesh. Those of a flap are cut into strips, so that it can bend. */
 class Shape {
+  constructor(private readonly hinge: Hinge | null) {}
+
   private readonly points: number[] = [];
   private readonly normals: number[] = [];
   private readonly uvs: number[] = [];
@@ -29,9 +33,12 @@ class Shape {
 
   /** A convex polygon, seen from above (up 1) or from below (-1). `corners` run anticlockwise seen from above. */
   polygon(corners: readonly Vec[], z: number, up: number, colour: THREE.Color, alpha = 1, uvs: readonly Vec[] = corners): void {
-    for (let i = 1; i + 1 < corners.length; i += 1) {
-      const order = up > 0 ? [0, i, i + 1] : [0, i + 1, i];
-      for (const n of order) this.add(corners[n], z, up, uvs[n], colour, alpha);
+    const whole: Corner[] = corners.map((p, i) => ({ p, uv: uvs[i] }));
+    for (const part of this.hinge ? strips(whole, this.hinge) : [whole]) {
+      for (let i = 1; i + 1 < part.length; i += 1) {
+        const order = up > 0 ? [0, i, i + 1] : [0, i + 1, i];
+        for (const n of order) this.add(part[n].p, z, up, part[n].uv, colour, alpha);
+      }
     }
   }
 
@@ -78,6 +85,9 @@ export interface Showing {
   readonly held: CreaseLine | null;
 }
 
+/** A mesh of the flap: what it was when flat, to be rolled from. */
+interface Bending { readonly geometry: THREE.BufferGeometry; readonly flat: Float32Array; readonly up: Float32Array; readonly places: Float32Array; readonly facing: Float32Array }
+
 export class SheetView {
   readonly group = new THREE.Group();
   /** The top of the pile. */
@@ -92,20 +102,32 @@ export class SheetView {
   private readonly flapShade: THREE.MeshBasicMaterial;
   private readonly built: THREE.BufferGeometry[] = [];
   private showing: Showing | null = null;
-  private axis = new THREE.Vector3(1, 0, 0);
-  private pivot = new THREE.Vector3();
+  private hinge: Hinge | null = null;
+  private readonly bending: Bending[] = [];
+  /** At low quality the kit draws no shadows, so the one under a flap in the air is drawn here. */
+  private readonly cast: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  private castFrom: Bending | null = null;
 
-  constructor(kit: Kit) {
+  constructor(private readonly kit: Kit) {
     const paper = paperTextures(kit);
-    const sheet = (map: THREE.Texture, roughness: number) => new THREE.MeshStandardMaterial({ map, bumpMap: paper.relief, bumpScale: 0.5, roughness });
+    const sheet = (map: THREE.Texture, roughness: number) => new THREE.MeshStandardMaterial({
+      // Thin paper lets a little of the lamp through, so the side in shade is never black.
+      map, bumpMap: paper.relief, bumpScale: 0.8, roughness, emissiveMap: map, emissive: 0xffffff, emissiveIntensity: 0.12,
+    });
+    // Ink lies in the paper: it takes a little of its tooth, and is never one flat colour.
+    const ink = grainTextures(kit, '#ffffff', 29, 10, 0.16);
+    for (const texture of [ink.map, ink.bumpMap]) texture.repeat.set(0.7, 0.7);
     this.front = sheet(paper.front, 0.86);
     this.back = sheet(paper.back, 0.74);
-    this.rim = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, transparent: true, depthWrite: false });
-    this.print = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, envMapIntensity: 0.25, transparent: true, depthWrite: false });
+    this.rim = new THREE.MeshStandardMaterial({ map: ink.map, bumpMap: ink.bumpMap, bumpScale: 0.4, vertexColors: true, roughness: 0.9, transparent: true, depthWrite: false });
+    this.print = new THREE.MeshPhysicalMaterial({ map: ink.map, bumpMap: ink.bumpMap, bumpScale: 0.3, vertexColors: true, roughness: 1, specularIntensity: 0.12, transparent: true, depthWrite: false });
     this.shade = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false });
     this.flapShade = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false });
-    this.group.add(this.still, this.flap);
-    this.flap.matrixAutoUpdate = false;
+    this.cast = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.3, depthFunc: THREE.LessDepth, side: THREE.DoubleSide }));
+    this.cast.frustumCulled = false;
+    this.cast.renderOrder = 6;
+    this.cast.visible = false;
+    this.group.add(this.still, this.flap, this.cast);
   }
 
   show(next: Showing): void {
@@ -114,30 +136,62 @@ export class SheetView {
     this.showing = next;
     this.clear();
     const { sheet, fold } = next;
-    this.height = (sheet.pieces.reduce((top, piece) => Math.max(top, piece.layer), 0) + 1) * LAYER;
+    this.height = heightOf(sheet);
     if (!fold) {
-      this.fill(this.still, sheet.pieces, next, this.shade);
+      this.fill(this.still, sheet.pieces, next, this.shade, null);
       return;
     }
     const { still, moving, hinge } = split(sheet, fold);
-    this.fill(this.still, still, next, this.shade);
-    this.fill(this.flap, moving, next, this.flapShade);
+    const { line, side } = fold;
+    this.hinge = { at: pointOn(line, 0), out: { x: line.nx * side, y: line.ny * side }, run: { x: -line.ny, y: line.nx }, z: hinge * LAYER };
+    this.fill(this.still, still, next, this.shade, null);
+    this.fill(this.flap, moving, next, this.flapShade, this.hinge);
     if (next.held) this.markHeld(next.held);
-    const at = pointOn(fold.line, 0);
-    this.pivot.set(at.x, at.y, hinge * LAYER);
-    // Turning about this axis brings the flap up towards the camera first.
-    this.axis.set(-fold.line.ny * -fold.side, fold.line.nx * -fold.side, 0);
     this.lift(0);
   }
 
   /** How far the flap has turned: 0 flat where it was, 1 flat on the other side. */
   lift(k: number): void {
-    const turn = new THREE.Matrix4().makeRotationAxis(this.axis, k * Math.PI);
-    const away = new THREE.Matrix4().makeTranslation(-this.pivot.x, -this.pivot.y, -this.pivot.z);
-    this.flap.matrix.makeTranslation(this.pivot.x, this.pivot.y, this.pivot.z).multiply(turn).multiply(away);
-    this.flap.matrixWorldNeedsUpdate = true;
+    const { hinge } = this;
+    if (!hinge) return;
+    for (const one of this.bending) {
+      roll(one.flat, one.up, one.places, one.facing, hinge, k);
+      one.geometry.getAttribute('position').needsUpdate = true;
+      one.geometry.getAttribute('normal').needsUpdate = true;
+    }
     // Lying flat the flap has the drawn shade of the rest; off the table the lamp throws the real one.
-    this.flapShade.opacity = Math.max(0, 1 - Math.min(k, 1 - k) * 40);
+    const off = Math.min(k, 1 - k);
+    this.flapShade.opacity = Math.max(0, 1 - off * 40);
+    this.cast.visible = this.kit.quality === 'low' && off > 0.01 && this.castFrom !== null;
+    if (this.cast.visible && this.castFrom) {
+      // Each corner goes on down the line from the lamp through it, to the top of the pile.
+      const ground = this.height + 0.004;
+      const { places } = this.castFrom;
+      const fallen = this.cast.geometry.getAttribute('position');
+      for (let i = 0; i < fallen.count; i += 1) {
+        const far = (LAMP_AT.z - ground) / (LAMP_AT.z - Math.max(ground, places[i * 3 + 2]));
+        fallen.setXYZ(i, LAMP_AT.x + (places[i * 3] - LAMP_AT.x) * far, LAMP_AT.y + (places[i * 3 + 1] - LAMP_AT.y) * far, ground);
+      }
+      fallen.needsUpdate = true;
+      this.cast.material.opacity = Math.min(1, off * 8) * 0.32;
+    }
+  }
+
+  /** The edges of the flap away from the hinge, where they come down: for the dust they raise. */
+  landing(sheet: Sheet, fold: Fold): Array<[Vec, Vec]> {
+    const { line, side } = fold;
+    const over: Hinge = { at: pointOn(line, 0), out: { x: -line.nx * side, y: -line.ny * side }, run: { x: 0, y: 0 }, z: 0 };
+    const out: Array<[Vec, Vec]> = [];
+    const highest = sheet.pieces.reduce((most, piece) => Math.max(most, piece.layer), 0);
+    for (const piece of sheet.pieces) {
+      if (piece.layer !== highest) continue;
+      const corners = outlineOnTable(piece);
+      corners.forEach((p, i) => {
+        const q = corners[(i + 1) % corners.length];
+        if (piece.edges[i] !== 'seam' && Math.max(reach(over, p), reach(over, q)) > 0.05) out.push([p, q]);
+      });
+    }
+    return out;
   }
 
   /** Takes down every mesh and frees what it was made of. */
@@ -146,6 +200,10 @@ export class SheetView {
     this.flap.clear();
     for (const geometry of this.built) geometry.dispose();
     this.built.length = 0;
+    this.bending.length = 0;
+    this.hinge = null;
+    this.castFrom = null;
+    this.cast.visible = false;
   }
 
   private put(group: THREE.Group, shape: Shape, material: THREE.Material, order: number, solid: boolean): void {
@@ -157,14 +215,27 @@ export class SheetView {
     mesh.castShadow = solid;
     mesh.receiveShadow = material !== this.shade && material !== this.flapShade;
     group.add(mesh);
+    if (group !== this.flap) return;
+    mesh.frustumCulled = false;
+    const places = new Float32Array(geometry.getAttribute('position').array);
+    const facing = new Float32Array(geometry.getAttribute('normal').array);
+    geometry.setAttribute('position', new THREE.BufferAttribute(places, 3).setUsage(THREE.DynamicDrawUsage));
+    geometry.setAttribute('normal', new THREE.BufferAttribute(facing, 3).setUsage(THREE.DynamicDrawUsage));
+    const one: Bending = { geometry, flat: places.slice(), up: facing.slice(), places, facing };
+    this.bending.push(one);
+    if (material !== this.front || this.kit.quality !== 'low') return;
+    this.castFrom = one;
+    this.cast.geometry.dispose();
+    this.cast.geometry = new THREE.BufferGeometry();
+    this.cast.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(places.length), 3));
   }
 
-  private fill(group: THREE.Group, pieces: readonly Piece[], showing: Showing, shadeMaterial: THREE.Material): void {
+  private fill(group: THREE.Group, pieces: readonly Piece[], showing: Showing, shadeMaterial: THREE.Material, hinge: Hinge | null): void {
     if (pieces.length === 0) return;
-    const front = new Shape();
-    const back = new Shape();
-    const rim = new Shape();
-    const shade = new Shape();
+    const front = new Shape(hinge);
+    const back = new Shape(hinge);
+    const rim = new Shape(hinge);
+    const shade = new Shape(null);
     let low = Infinity;
     let high = 0;
     for (const piece of pieces) {
@@ -208,7 +279,7 @@ export class SheetView {
         for (const [v, a] of corner) shade.add(v, under, 1, v, BLACK, a);
       });
     }
-    const print = new Shape();
+    const print = new Shape(hinge);
     const planes: Array<[number, number]> = [[high + LAYER * 0.3, 1], [low - LAYER * 0.3, -1]];
     this.printCreases(print, pieces, showing, planes);
     this.printDots(print, pieces, showing.sheet, planes);
@@ -221,7 +292,7 @@ export class SheetView {
 
   /** The crease in hand runs along the edge where the flap lifts, so it is drawn by itself over both parts. */
   private markHeld(held: CreaseLine): void {
-    const mark = new Shape();
+    const mark = new Shape(null);
     for (const part of held.creased) dotted(held.line, part, 0.042, (p) => mark.disc(p, 0.042, this.height + LAYER, 1, HELD, 1, 10));
     this.put(this.still, mark, this.print, 4, false);
   }
@@ -274,6 +345,11 @@ export class SheetView {
       }
     }
   }
+}
+
+/** How high the pile of a sheet is, lying flat. */
+export function heightOf(sheet: Sheet): number {
+  return (sheet.pieces.reduce((top, piece) => Math.max(top, piece.layer), 0) + 1) * LAYER;
 }
 
 /** Every dot sits at a whole step along its line, so dots on two layers fall on each other. */
